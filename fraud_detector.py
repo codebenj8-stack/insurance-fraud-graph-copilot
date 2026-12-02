@@ -1,7 +1,11 @@
+import json
 import logging
 import os
+import inspect
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 from dotenv import load_dotenv
 from neo4j import GraphDatabase
 from pydantic import BaseModel, Field
@@ -17,8 +21,11 @@ load_dotenv()
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
+AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
+BEDROCK_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "us.anthropic.claude-3-5-sonnet-20241022-v2:0")
 
 
+# --- Structured Output Models (Defensible & Auditable Schema) ---
 class FraudSignal(BaseModel):
     signal_type: str
     severity: str
@@ -35,6 +42,7 @@ class InvestigatorBrief(BaseModel):
     requires_human_review: bool
     signals: List[FraudSignal]
     recommended_next_steps: List[str]
+    caseworker_narrative: Optional[str] = None
 
 
 class FraudGraphEngine:
@@ -61,26 +69,22 @@ class FraudGraphEngine:
 
     def ingest_sample_claims(self):
         cypher = """
-        // Merge Claimants (Isolated from any existing :Person nodes)
         MERGE (p1:Claimant {person_id: 'CUST-101'}) SET p1.name = 'Oliver Davies', p1.postcode = 'L1 8JQ'
         MERGE (p2:Claimant {person_id: 'CUST-102'}) SET p2.name = 'Liam Murphy', p2.postcode = 'L3 9SJ'
         MERGE (p3:Claimant {person_id: 'CUST-103'}) SET p3.name = 'Sophie Patel', p3.postcode = 'L15 3HE'
         MERGE (p4:Claimant {person_id: 'CUST-104'}) SET p4.name = 'Hannah Wright', p4.postcode = 'M1 1AE'
 
-        // Merge Shared Identifiers
         MERGE (ph_ring:ContactPhone {number: '+447700900412'})
         MERGE (ph_clean:ContactPhone {number: '+447700900899'})
         MERGE (bank_ring:PayoutAccount {iban: 'GB29NWBK60161331926819'})
         MERGE (garage_ring:RepairGarage {garage_id: 'GAR-09'}) SET garage_ring.name = 'Mersey Rapid Repairs Ltd', garage_ring.location = 'Liverpool'
         MERGE (garage_clean:RepairGarage {garage_id: 'GAR-22'}) SET garage_clean.name = 'North West Auto Care', garage_clean.location = 'Manchester'
 
-        // Merge Claims
         MERGE (c1:MotorClaim {claim_id: 'CLM-8801'}) SET c1.date = '2026-11-10', c1.amount_gbp = 4850.00, c1.incident_type = 'Rear-End Collision'
         MERGE (c2:MotorClaim {claim_id: 'CLM-8802'}) SET c2.date = '2026-11-14', c2.amount_gbp = 5120.00, c2.incident_type = 'Rear-End Collision'
         MERGE (c3:MotorClaim {claim_id: 'CLM-8803'}) SET c3.date = '2026-11-19', c3.amount_gbp = 4990.00, c3.incident_type = 'Roundabout Side-Swipe'
         MERGE (c4:MotorClaim {claim_id: 'CLM-8804'}) SET c4.date = '2026-11-20', c4.amount_gbp = 1200.00, c4.incident_type = 'Windscreen Damage'
 
-        // Wire Fraud Ring Relationships
         MERGE (p1)-[:FILED]->(c1)
         MERGE (c1)-[:REPAIRED_AT]->(garage_ring)
         MERGE (p2)-[:FILED]->(c2)
@@ -93,7 +97,6 @@ class FraudGraphEngine:
         MERGE (p3)-[:PAYOUT_TO]->(bank_ring)
         MERGE (p1)-[:PAYOUT_TO]->(bank_ring)
 
-        // Wire Legitimate Claim
         MERGE (p4)-[:FILED]->(c4)
         MERGE (c4)-[:REPAIRED_AT]->(garage_clean)
         MERGE (p4)-[:HAS_PHONE]->(ph_clean)
@@ -173,16 +176,87 @@ class FraudGraphEngine:
         )
 
 
+class InvestigatorCopilot:
+    """
+    Translates deterministic Neo4j graph signals into a grounded, plain-English
+    caseworker brief for UK Special Investigations Unit (SIU) reviewers.
+    """
+
+    SYSTEM_PROMPT = inspect.cleandoc("""
+        You are a UK Motor Insurance Fraud Investigation Copilot operating under FCA Consumer Duty
+        and UK GDPR standards. Summarize the provided JSON graph evidence into a concise, objective,
+        defensible caseworker note (3-4 sentences).
+
+        Rules:
+        1) Cite only facts present in the JSON—never invent details.
+        2) Preserve masked PII tokens exactly as provided.
+        3) Explicitly state that human SIU review is required and automated payout is held ONLY when
+           requires_human_review is true; otherwise confirm standard claims processing applies.
+    """)
+
+    def __init__(self, region_name: str = AWS_REGION, model_id: str = BEDROCK_MODEL_ID):
+        self.model_id = model_id
+        self.bedrock = boto3.client("bedrock-runtime", region_name=region_name)
+
+    def summarize_brief(self, brief: InvestigatorBrief) -> str:
+        evidence_payload = brief.model_dump_json(exclude={"caseworker_narrative"}, indent=2)
+
+        try:
+            response = self.bedrock.converse(
+                modelId=self.model_id,
+                system=[{"text": self.SYSTEM_PROMPT}],
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [{"text": f"Generate SIU caseworker note from this graph audit:\n{evidence_payload}"}],
+                    }
+                ],
+                inferenceConfig={"temperature": 0.1, "maxTokens": 300},
+            )
+            logger.info("Generated grounded caseworker narrative via Amazon Bedrock.")
+            return response["output"]["message"]["content"][0]["text"].strip()
+
+        except (NoCredentialsError, ClientError, BotoCoreError) as exc:
+            logger.warning(f"Bedrock unavailable ({type(exc).__name__}); using deterministic template fallback.")
+            return self._deterministic_fallback(brief)
+
+    @staticmethod
+    def _deterministic_fallback(brief: InvestigatorBrief) -> str:
+        if not brief.signals:
+            return (
+                f"Claim {brief.target_claim_id} returned a low risk score ({brief.risk_score}/100) "
+                "with no multi-hop graph anomalies detected. Standard claims processing applies."
+            )
+
+        signal_descriptions = "; ".join(s.evidence_summary for s in brief.signals)
+
+        if not brief.requires_human_review:
+            return (
+                f"Claim {brief.target_claim_id} returned a low risk score ({brief.risk_score}/100) "
+                f"with {len(brief.signals)} minor indicator(s) noted for audit—{signal_descriptions} "
+                "Risk remains below the SIU escalation threshold; standard claims processing applies."
+            )
+
+        return (
+            f"SIU Alert for Claim {brief.target_claim_id} (Risk Score: {brief.risk_score}/100): "
+            f"Graph traversal identified {len(brief.signals)} corroborating fraud indicators—{signal_descriptions} "
+            "In accordance with FCA Consumer Duty governance, automated payout is held pending mandatory human investigator review."
+        )
+
+
 if __name__ == "__main__":
     engine = FraudGraphEngine(NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD)
+    copilot = InvestigatorCopilot()
     try:
         engine.setup_schema()
         engine.ingest_sample_claims()
-
         logger.info("Running audit investigation on target claim CLM-8801...")
         brief = engine.detect_fraud_signals("CLM-8801")
-
-        print("\n=== AUDITABLE INVESTIGATOR BRIEF (JSON) ===")
+        brief.caseworker_narrative = copilot.summarize_brief(brief)
+        print("\n=== CASEWORKER EXECUTIVE SUMMARY ===")
+        print(brief.caseworker_narrative)
+        print("\n=== FULL AUDITABLE INVESTIGATOR BRIEF (JSON) ===")
         print(brief.model_dump_json(indent=2))
     finally:
         engine.close()
+
